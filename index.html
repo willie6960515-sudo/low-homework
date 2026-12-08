@@ -59,6 +59,18 @@
         /* Summary Cards */
         .summary-card { transition: transform 0.2s; }
         .summary-card:hover { transform: translateY(-2px); }
+        .summary-assignment-toggle {
+            min-height: 44px; padding: 8px 12px; border-radius: 8px;
+            background: #FFFFFF; color: #1D4ED8; font-weight: 700; font-size: 0.875rem;
+            cursor: pointer; flex-shrink: 0;
+        }
+        .summary-assignment-toggle:hover { background: #EFF6FF; }
+        .summary-assignment-toggle:focus-visible { outline: 3px solid #FBBF24; outline-offset: 2px; }
+        .summary-assignment-card.is-collapsed .summary-assignment-header {
+            width: 100%; flex-direction: row; flex-wrap: wrap; align-items: center;
+            justify-content: space-between; padding: 10px 16px; gap: 8px 16px;
+        }
+        .summary-assignment-body[hidden] { display: none; }
         .summary-seat { position: relative; }
         .summary-seat .student-family-badge { position: absolute; top: -4px; right: -4px; z-index: 1; }
         .summary-student-seat:has(.student-family-badge) { padding-right: 1.0625rem; }
@@ -84,7 +96,7 @@
         <!-- 標題與登入區 -->
         <header class="flex flex-col md:flex-row justify-between items-center relative gap-4">
             <div class="text-center md:text-left">
-                <h1 class="text-3xl sm:text-4xl font-bold text-gray-700">每日作業繳交紀錄 <span class="text-sm text-blue-500 font-bold ml-2">v16.10 (總表家別標記)</span></h1>
+                <h1 class="text-3xl sm:text-4xl font-bold text-gray-700">每日作業繳交紀錄 <span class="text-sm text-blue-500 font-bold ml-2">v16.11 (總表收合與全班訂正)</span></h1>
                 <p class="text-lg text-gray-500 mt-2 flex items-center gap-2 justify-center md:justify-start">
                     <span id="app-mode-label">單機模式 (未登入)</span>
                     <span id="save-indicator" class="text-xs bg-gray-200 text-gray-600 px-2 py-0.5 rounded-full hidden">已存檔</span>
@@ -205,14 +217,19 @@
             
             <!-- 學生點名格 -->
             <main class="mt-2">
-                <div class="flex justify-between items-end mb-4 px-1">
+                <div class="flex flex-wrap justify-between items-end gap-3 mb-4 px-1">
                     <div>
                         <h2 class="text-2xl font-bold text-gray-700">學生列表</h2>
                         <p class="text-sm text-gray-400">點擊：未交 → 繳交 → 待訂正 → 繳交 (灰色表示該生今日請假，強制鎖定)</p>
                     </div>
-                    <button id="mark-all-submitted" class="text-sm bg-blue-100 text-blue-700 hover:bg-blue-200 px-4 py-2 rounded-full font-bold transition shadow-sm">
-                        一鍵全班繳交
-                    </button>
+                    <div class="flex flex-wrap gap-2">
+                        <button id="mark-all-submitted" class="text-sm bg-blue-100 text-blue-700 hover:bg-blue-200 px-4 py-2 min-h-[44px] rounded-full font-bold transition shadow-sm">
+                            一鍵全班繳交
+                        </button>
+                        <button id="mark-all-correction" class="text-sm bg-indigo-100 text-indigo-700 hover:bg-indigo-200 px-4 py-2 min-h-[44px] rounded-full font-bold transition shadow-sm">
+                            一鍵全班待訂正
+                        </button>
+                    </div>
                 </div>
                 
                 <div id="student-grid" class="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-8 lg:grid-cols-10 gap-3"></div>
@@ -321,6 +338,7 @@
                 currentAssignmentName: document.getElementById('current-assignment-name'),
                 deleteAssignmentBtn: document.getElementById('delete-assignment-btn'),
                 markAllBtn: document.getElementById('mark-all-submitted'),
+                markAllCorrectionBtn: document.getElementById('mark-all-correction'),
                 downloadBtn: document.getElementById('download-csv'),
                 csvUpload: document.getElementById('csv-upload'),
                 modal: document.getElementById('custom-modal'),
@@ -373,7 +391,8 @@
             let pendingAction = null;
             let currentTab = 'daily'; 
             let currentSummaryStatus = 'not-submitted';
-            let summaryViewMode = 'by-assignment'; 
+            let summaryViewMode = 'by-assignment';
+            const collapsedSummaryAssignments = new Set(); 
             
             let isCloudMode = false;
             let currentUser = null;
@@ -823,11 +842,11 @@
                                 const shortDate = date.substring(5).replace('-', '/');
                                 
                                 const card = document.createElement('div');
-                                card.className = 'flex flex-col md:flex-row bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden';
+                                card.className = 'summary-assignment-card flex flex-col md:flex-row bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden';
                                 
                                 const headerColor = isMissing ? 'bg-[#4A89F3]' : 'bg-[#4A89F3]'; 
                                 const leftBox = document.createElement('div');
-                                leftBox.className = `w-full md:w-56 ${headerColor} text-white p-5 flex flex-col justify-center gap-2 flex-shrink-0`;
+                                leftBox.className = `summary-assignment-header w-full md:w-56 ${headerColor} text-white p-5 flex flex-col justify-center gap-2 flex-shrink-0`;
                                 leftBox.innerHTML = `
                                     <div class="text-xl font-bold flex items-center gap-2">
                                         <span>📝</span> <span>${assign.name}</span>
@@ -843,7 +862,32 @@
                                 `;
                                 
                                 const rightBox = document.createElement('div');
-                                rightBox.className = 'p-5 flex-1 flex flex-wrap gap-3 items-center md:border-l border-gray-100 bg-white';
+                                rightBox.className = 'summary-assignment-body p-5 flex-1 flex flex-wrap gap-3 items-center md:border-l border-gray-100 bg-white';
+                                rightBox.id = 'summary-seats-' + els.summaryGrid.children.length;
+
+                                const collapseKey = JSON.stringify([date, assign.id]);
+                                const toggle = document.createElement('button');
+                                toggle.type = 'button';
+                                toggle.className = 'summary-assignment-toggle';
+                                toggle.setAttribute('aria-controls', rightBox.id);
+                                const updateCollapsedState = () => {
+                                    const collapsed = collapsedSummaryAssignments.has(collapseKey);
+                                    card.classList.toggle('is-collapsed', collapsed);
+                                    rightBox.hidden = collapsed;
+                                    toggle.textContent = collapsed ? '展開 ▾' : '收起 ▴';
+                                    toggle.setAttribute('aria-expanded', String(!collapsed));
+                                    toggle.setAttribute('aria-label', (collapsed ? '展開' : '收起') + '「' + assign.name + '」的座號');
+                                };
+                                toggle.addEventListener('click', () => {
+                                    if (collapsedSummaryAssignments.has(collapseKey)) {
+                                        collapsedSummaryAssignments.delete(collapseKey);
+                                    } else {
+                                        collapsedSummaryAssignments.add(collapseKey);
+                                    }
+                                    updateCollapsedState();
+                                });
+                                updateCollapsedState();
+                                leftBox.appendChild(toggle);
                                 
                                 missingStudents.sort((a,b) => a.seatNumber - b.seatNumber).forEach(s => {
                                     const btn = document.createElement('div');
@@ -1247,21 +1291,28 @@
                 }
             });
 
-            els.markAllBtn.addEventListener('click', () => {
+            function confirmMarkAll(status) {
                 const active = getActiveAssignment();
-                if(!active) return alert("請先新增作業！");
-                els.modalTitle.textContent = '全部標記為繳交？'; els.modalDesc.textContent = '這會覆蓋「目前選定作業」的所有狀態。';
-                pendingAction = () => { 
+                if (!active) return alert("請先新增作業！");
+                const assignmentDate = currentDate;
+                const label = statusMap[status].text;
+                els.modalTitle.textContent = '全班標記為「' + label + '」？';
+                els.modalDesc.textContent = '將「' + active.name + '」所有未請假學生的狀態設為「' + label + '」，請假學生會自動略過。';
+                pendingAction = () => {
                     const currentAbsent = getGlobalAbsentSeats();
-                    students.forEach(s => {
-                        if (!currentAbsent.includes(s.seatNumber)) {
-                            active.records[s.seatNumber] = 'submitted'; 
+                    students.forEach(student => {
+                        if (!currentAbsent.includes(student.seatNumber)) {
+                            active.records[student.seatNumber] = status;
                         }
                     });
-                    render(); saveData(); 
+                    render();
+                    saveSpecificDateData(assignmentDate);
                 };
                 els.modal.classList.remove('hidden');
-            });
+            }
+
+            els.markAllBtn.addEventListener('click', () => confirmMarkAll('submitted'));
+            els.markAllCorrectionBtn.addEventListener('click', () => confirmMarkAll('to-be-corrected'));
             els.modalConfirm.addEventListener('click', () => { if(pendingAction) pendingAction(); els.modal.classList.add('hidden'); });
             els.modalCancel.addEventListener('click', () => els.modal.classList.add('hidden'));
             
