@@ -59,12 +59,15 @@
         /* Summary Cards */
         .summary-card { transition: transform 0.2s; }
         .summary-card:hover { transform: translateY(-2px); }
+        .summary-assignment-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+        .summary-assignment-name { min-width: 0; overflow-wrap: anywhere; }
         .summary-assignment-toggle {
-            min-height: 44px; padding: 8px 12px; border-radius: 8px;
-            background: #FFFFFF; color: #1D4ED8; font-weight: 700; font-size: 0.875rem;
+            display: inline-flex; align-items: center; justify-content: center;
+            width: 24px; height: 28px; padding: 0; border: 0; border-radius: 4px;
+            background: transparent; color: #FFFFFF; font-weight: 700; font-size: 0.875rem;
             cursor: pointer; flex-shrink: 0;
         }
-        .summary-assignment-toggle:hover { background: #EFF6FF; }
+        .summary-assignment-toggle:hover { background: rgba(255, 255, 255, 0.18); }
         .summary-assignment-toggle:focus-visible { outline: 3px solid #FBBF24; outline-offset: 2px; }
         .summary-assignment-card.is-collapsed .summary-assignment-header {
             width: 100%; flex-direction: row; flex-wrap: wrap; align-items: center;
@@ -96,7 +99,7 @@
         <!-- 標題與登入區 -->
         <header class="flex flex-col md:flex-row justify-between items-center relative gap-4">
             <div class="text-center md:text-left">
-                <h1 class="text-3xl sm:text-4xl font-bold text-gray-700">每日作業繳交紀錄 <span class="text-sm text-blue-500 font-bold ml-2">v16.11 (總表收合與全班訂正)</span></h1>
+                <h1 class="text-3xl sm:text-4xl font-bold text-gray-700">每日作業繳交紀錄 <span class="text-sm text-blue-500 font-bold ml-2">v16.12 (小箭頭收合)</span></h1>
                 <p class="text-lg text-gray-500 mt-2 flex items-center gap-2 justify-center md:justify-start">
                     <span id="app-mode-label">單機模式 (未登入)</span>
                     <span id="save-indicator" class="text-xs bg-gray-200 text-gray-600 px-2 py-0.5 rounded-full hidden">已存檔</span>
@@ -848,8 +851,8 @@
                                 const leftBox = document.createElement('div');
                                 leftBox.className = `summary-assignment-header w-full md:w-56 ${headerColor} text-white p-5 flex flex-col justify-center gap-2 flex-shrink-0`;
                                 leftBox.innerHTML = `
-                                    <div class="text-xl font-bold flex items-center gap-2">
-                                        <span>📝</span> <span>${assign.name}</span>
+                                    <div class="summary-assignment-title text-xl font-bold">
+                                        <span>📝</span> <span class="summary-assignment-name">${assign.name}</span>
                                     </div>
                                     <div class="flex gap-2">
                                         <span class="bg-white/20 text-white/90 text-sm px-3 py-1 rounded-full w-fit flex items-center gap-1">
@@ -874,7 +877,7 @@
                                     const collapsed = collapsedSummaryAssignments.has(collapseKey);
                                     card.classList.toggle('is-collapsed', collapsed);
                                     rightBox.hidden = collapsed;
-                                    toggle.textContent = collapsed ? '展開 ▾' : '收起 ▴';
+                                    toggle.textContent = collapsed ? '▸' : '▾';
                                     toggle.setAttribute('aria-expanded', String(!collapsed));
                                     toggle.setAttribute('aria-label', (collapsed ? '展開' : '收起') + '「' + assign.name + '」的座號');
                                 };
@@ -887,7 +890,7 @@
                                     updateCollapsedState();
                                 });
                                 updateCollapsedState();
-                                leftBox.appendChild(toggle);
+                                leftBox.querySelector('.summary-assignment-title').appendChild(toggle);
                                 
                                 missingStudents.sort((a,b) => a.seatNumber - b.seatNumber).forEach(s => {
                                     const btn = document.createElement('div');
