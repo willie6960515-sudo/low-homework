@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>多作業繳交紀錄 v16.8 (完美連動版)</title>
+    <title>作業繳交 v005</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
     
@@ -85,6 +85,11 @@
             border-radius: inherit; animation: fadeIn 0.2s;
         }
         @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+        #cloud-sync-notice { padding:12px 14px; border:1px solid #dfc07d; border-radius:10px; background:#fff5d9; color:#674c0e; }
+        #cloud-sync-notice[hidden], #cloud-sync-notice button[hidden] { display:none; }
+        #cloud-sync-notice p { margin:0 0 8px; line-height:1.6; }
+        #cloud-sync-notice>div { display:flex; flex-wrap:wrap; gap:8px; }
+        #cloud-sync-notice button { padding:8px 12px; border:1px solid #cba854; border-radius:7px; background:white; color:#674c0e; cursor:pointer; min-height:40px; font:inherit; }
     </style>
 </head>
 <body class="p-4 sm:p-6 md:p-8">
@@ -99,7 +104,7 @@
         <!-- 標題與登入區 -->
         <header class="flex flex-col md:flex-row justify-between items-center relative gap-4">
             <div class="text-center md:text-left">
-                <h1 class="text-3xl sm:text-4xl font-bold text-gray-700">每日作業繳交紀錄 <span class="text-sm text-blue-500 font-bold ml-2">v16.12 (小箭頭收合)</span></h1>
+                <h1 class="text-3xl sm:text-4xl font-bold text-gray-700">每日作業繳交紀錄 <span class="text-sm text-blue-500 font-bold ml-2">v005</span></h1>
                 <p class="text-lg text-gray-500 mt-2 flex items-center gap-2 justify-center md:justify-start">
                     <span id="app-mode-label">單機模式 (未登入)</span>
                     <span id="save-indicator" class="text-xs bg-gray-200 text-gray-600 px-2 py-0.5 rounded-full hidden">已存檔</span>
@@ -122,6 +127,14 @@
             </div>
         </header>
 
+        <div id="cloud-sync-notice" role="status" hidden>
+            <p id="cloud-sync-message"></p>
+            <div>
+                <button type="button" id="cloud-retry-read" hidden>重新載入</button>
+                <button type="button" id="cloud-retry-write" hidden>重試同步</button>
+                <button type="button" id="cloud-backup-pending" hidden>備份待同步</button>
+            </div>
+        </div>
         <!-- 主導航 Tabs -->
         <nav class="flex space-x-1 border-b border-gray-200">
             <button id="nav-daily" class="nav-tab active px-5 py-3 font-bold rounded-t-lg text-lg">📅 每日點名</button>
@@ -404,6 +417,418 @@
             let unsubscribeBoard = null; 
             let db = null;
             let auth = null;
+            let unsubscribeSelectedDay = null;
+            let subscribedToday = '';
+
+function mergeAssignments(base, local, remote) {
+  const equal = (a,b) => JSON.stringify(a) === JSON.stringify(b);
+  const baseMap = new Map(base.map(a=>[a.id,a]));
+  const localMap = new Map(local.map(a=>[a.id,a]));
+  let result = remote.filter(a=> !baseMap.has(a.id) || localMap.has(a.id)).map(a=>structuredClone(a));
+  for (const item of local) {
+    const before = baseMap.get(item.id);
+    const index = result.findIndex(a=>a.id===item.id);
+    if (before && equal(before,item)) continue;
+    // An assignment deleted remotely must not reappear through an unrelated status edit.
+    if (index < 0 && before) continue;
+    if (index < 0) { result.push(structuredClone(item)); continue; }
+    const target = result[index];
+    for (const key of new Set([...Object.keys(before||{}),...Object.keys(item)])) {
+      if (key==='id') continue;
+      if (key==='records') {
+        target.records ||= {};
+        const oldRecords = before?.records || {};
+        for (const seat of new Set([...Object.keys(oldRecords),...Object.keys(item.records||{})])) {
+          if (!equal(oldRecords[seat], item.records?.[seat])) {
+            if (Object.hasOwn(item.records||{},seat)) target.records[seat]=item.records[seat];
+            else delete target.records[seat];
+          }
+        }
+      } else if (!equal(before?.[key],item[key])) {
+        if (Object.hasOwn(item,key)) target[key]=structuredClone(item[key]);
+        else delete target[key];
+      }
+    }
+  }
+  return result;
+}
+
+
+            const pendingPrefix = 'homework_tracker_low_pending:';
+            let cloudRecords = {};
+            let editBases = {};
+            let readErrors = {};
+            let syncError = '';
+            let scopeKey = '';
+            let scopeGeneration = 0;
+            let cloudSession = 0;
+            let flushingOperations = false;
+            let flushRequested = false;
+            let manualRetryRequested = false;
+            let memoryOperations = [];
+            let operationClock = 0;
+            let midnightTimer = null;
+            const notice = document.getElementById('cloud-sync-notice');
+            const noticeText = document.getElementById('cloud-sync-message');
+            const retryRead = document.getElementById('cloud-retry-read');
+            const retryWrite = document.getElementById('cloud-retry-write');
+            const backupPending = document.getElementById('cloud-backup-pending');
+
+            function todayDateString() {
+                const now = new Date();
+                return new Date(now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+            }
+
+            function pendingOperations() {
+                const operations = [...memoryOperations];
+                for (let index = 0; index < localStorage.length; index++) {
+                    const key = localStorage.key(index);
+                    if (!key?.startsWith(pendingPrefix)) continue;
+                    const raw = localStorage.getItem(key);
+                    if (!raw) continue;
+                    const operation = JSON.parse(raw);
+                    if (!operation?.id || !operation.uid || !operation.date || !Array.isArray(operation.base) || !Array.isArray(operation.local)) {
+                        throw Error('待同步資料格式異常，請先下載備份。');
+                    }
+                    operations.push(operation);
+                }
+                return operations.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+            }
+
+            function refreshCloudNotice() {
+                let pending = [];
+                try { pending = pendingOperations().filter(operation => operation.uid === currentUser?.uid); }
+                catch (error) { syncError = error.message; }
+                const messages = Object.values(readErrors);
+                if (syncError) messages.push(syncError);
+                if (pending.length) messages.push('作業待同步 ' + pending.length + ' 筆，請保留此瀏覽器的網站資料。');
+                notice.hidden = messages.length === 0;
+                noticeText.textContent = messages.join(' ');
+                retryRead.hidden = Object.keys(readErrors).length === 0;
+                retryWrite.hidden = pending.length === 0;
+                backupPending.hidden = pending.length === 0 && !syncError;
+            }
+
+            function acceptRemoteDay(date, remote) {
+                cloudRecords[date] = structuredClone(remote);
+                let value = structuredClone(remote);
+                try {
+                    for (const operation of pendingOperations()) {
+                        if (operation.uid === currentUser?.uid && operation.date === date) {
+                            value = mergeAssignments(operation.base, operation.local, value);
+                        }
+                    }
+                } catch (error) { syncError = error.message; }
+                allData[date] = value;
+                editBases[date] = structuredClone(value);
+            }
+
+            function repaintCloudData() {
+                loadAssignmentsForDate(currentDate);
+                if (currentTab === 'daily') render();
+                else renderSummary(currentSummaryStatus);
+                refreshCloudNotice();
+            }
+
+            function stopAssignmentScope() {
+                scopeGeneration++;
+                if (unsubscribeData) unsubscribeData();
+                unsubscribeData = null;
+                if (unsubscribeSelectedDay) unsubscribeSelectedDay();
+                unsubscribeSelectedDay = null;
+                scopeKey = '';
+            }
+
+            function updateAssignmentScope(force = false) {
+                if (!isCloudMode || !currentUser || !db) return;
+                const year = calendarDate.getFullYear();
+                const month = calendarDate.getMonth();
+                const monthStart = year + '-' + String(month + 1).padStart(2, '0') + '-01';
+                const nextMonth = new Date(year, month + 1, 1);
+                const monthEnd = nextMonth.getFullYear() + '-' + String(nextMonth.getMonth() + 1).padStart(2, '0') + '-01';
+                const history = currentTab !== 'daily';
+                const end = history ? todayDateString() : monthEnd;
+                const start = history ? '' : monthStart;
+                const selectedOutside = !history && (currentDate < monthStart || currentDate >= monthEnd);
+                const nextKey = currentUser.uid + '|' + start + '|' + end + '|' + (selectedOutside ? currentDate : '');
+                if (!force && nextKey === scopeKey) return;
+                stopAssignmentScope();
+                scopeKey = nextKey;
+                const generation = scopeGeneration;
+                delete readErrors.records;
+                delete readErrors.selected;
+                els.loadingOverlay.style.display = 'flex';
+                const collection = db.collection('users').doc(currentUser.uid).collection('daily_records_low');
+                const documentId = firebase.firestore.FieldPath.documentId();
+                let query = collection.where(documentId, '<', end);
+                if (!history) query = query.where(documentId, '>=', start);
+                const inScope = date => date >= start && date < end;
+                let selectedReady = !selectedOutside;
+                let scopeReady = false;
+                const finish = () => {
+                    if (scopeReady && selectedReady) els.loadingOverlay.style.display = 'none';
+                    repaintCloudData();
+                };
+                unsubscribeData = query.onSnapshot({ includeMetadataChanges: true }, snapshot => {
+                    if (generation !== scopeGeneration) return;
+                    const returned = new Set(snapshot.docs.map(document => document.id));
+                    for (const date of Object.keys(cloudRecords)) {
+                        if (inScope(date) && !returned.has(date)) acceptRemoteDay(date, []);
+                    }
+                    snapshot.docs.forEach(document => acceptRemoteDay(document.id, document.data().assignments || []));
+                    if (!history && !selectedOutside && !returned.has(currentDate)) acceptRemoteDay(currentDate, []);
+                    scopeReady = true;
+                    if (snapshot.metadata.fromCache) readErrors.records = '目前顯示快取資料，作業尚待雲端確認。';
+                    else delete readErrors.records;
+                    finish();
+                }, error => {
+                    if (generation !== scopeGeneration) return;
+                    readErrors.records = '作業資料載入未完成（' + (error.code || error.message) + '），請按重新載入。';
+                    els.loadingOverlay.style.display = 'none';
+                    refreshCloudNotice();
+                    if (currentTab !== 'daily' && !Object.keys(cloudRecords).some(inScope)) {
+                        els.summaryGrid.classList.add('hidden');
+                        els.summaryEmpty.classList.remove('hidden');
+                        els.summaryEmpty.querySelector('h3').textContent = '資料尚未完整載入，請重新載入後確認';
+                    }
+                });
+                if (selectedOutside) {
+                    const date = currentDate;
+                    unsubscribeSelectedDay = collection.doc(date).onSnapshot({ includeMetadataChanges: true }, snapshot => {
+                        if (generation !== scopeGeneration) return;
+                        acceptRemoteDay(date, snapshot.exists ? snapshot.data().assignments || [] : []);
+                        selectedReady = true;
+                        if (snapshot.metadata.fromCache) readErrors.selected = '所選日期目前使用快取資料，尚待雲端確認。';
+                        else delete readErrors.selected;
+                        finish();
+                    }, error => {
+                        if (generation !== scopeGeneration) return;
+                        readErrors.selected = '所選日期載入失敗（' + (error.code || error.message) + '）。';
+                        els.loadingOverlay.style.display = 'none';
+                        refreshCloudNotice();
+                    });
+                }
+            }
+
+            function subscribeTodayAbsences(session) {
+                const date = todayDateString();
+                absentData = {};
+                if (unsubscribeBoard) unsubscribeBoard();
+                unsubscribeBoard = db.collection('users').doc(currentUser.uid).collection('board_records_low').doc(date)
+                    .onSnapshot(snapshot => {
+                        if (session !== cloudSession) return;
+                        const data = snapshot.exists ? snapshot.data() : {};
+                        absentData = { [date]: [...new Set([...(data.absentSeats || []), ...Object.keys(data.leaves || {}).map(Number)])] };
+                        delete readErrors.absences;
+                        repaintCloudData();
+                    }, error => {
+                        if (session !== cloudSession) return;
+                        readErrors.absences = '今天的請假名單載入失敗（' + (error.code || error.message) + '）。';
+                        refreshCloudNotice();
+                    });
+                subscribedToday = date;
+            }
+
+            function handleLoginSuccess(user) {
+                cloudSession++;
+                manualRetryRequested = false;
+                const session = cloudSession;
+                stopAssignmentScope();
+                if (unsubscribeSettings) unsubscribeSettings();
+                if (unsubscribeBoard) unsubscribeBoard();
+                allData = {};
+                cloudRecords = {};
+                editBases = {};
+                readErrors = {};
+                syncError = '';
+                setAppMode('cloud');
+                els.loginBtn.classList.add('hidden');
+                els.userInfo.classList.remove('hidden');
+                els.userInfo.classList.add('flex');
+                els.logoutBtn.classList.remove('hidden');
+                els.userName.textContent = user.displayName;
+                const settings = db.collection('users').doc(user.uid).collection('settings').doc('config_low');
+                unsubscribeSettings = settings.onSnapshot(snapshot => {
+                    if (session !== cloudSession) return;
+                    if (snapshot.exists) {
+                        const data = snapshot.data();
+                        if (data.start) els.startSeat.value = data.start;
+                        if (data.end) els.endSeat.value = data.end;
+                        if (data.exclude) els.excludeSeats.value = data.exclude;
+                        if (data.customNames) students = data.customNames.map(item => ({ seatNumber: item.s, name: item.n }));
+                        if (data.customGroups) studentGroups = data.customGroups;
+                    } else saveSettings();
+                    delete readErrors.settings;
+                    repaintCloudData();
+                }, error => {
+                    if (session !== cloudSession) return;
+                    readErrors.settings = '學生分組設定載入失敗（' + (error.code || error.message) + '）。';
+                    refreshCloudNotice();
+                });
+                subscribeTodayAbsences(session);
+                scheduleMidnightRefresh();
+                updateAssignmentScope();
+                flushPendingOperations();
+            }
+
+            function handleLogoutSuccess() {
+                cloudSession++;
+                manualRetryRequested = false;
+                clearTimeout(midnightTimer);
+                stopAssignmentScope();
+                if (unsubscribeSettings) unsubscribeSettings();
+                if (unsubscribeBoard) unsubscribeBoard();
+                unsubscribeSettings = unsubscribeBoard = null;
+                cloudRecords = {};
+                editBases = {};
+                readErrors = {};
+                syncError = '';
+                absentData = {};
+                setAppMode('local');
+                els.loginBtn.classList.remove('hidden');
+                els.userInfo.classList.add('hidden');
+                els.userInfo.classList.remove('flex');
+                els.logoutBtn.classList.add('hidden');
+                els.loadingOverlay.style.display = 'none';
+                loadLocalData();
+                loadAssignmentsForDate(currentDate);
+                switchTab('daily');
+                refreshCloudNotice();
+            }
+
+            function saveSpecificDateData(date) {
+                if (!isCloudMode || !currentUser) {
+                    try {
+                        localStorage.setItem(LOCAL_STORAGE_KEY_DATA, JSON.stringify(allData));
+                        showSaveStatus('已儲存至本機');
+                    } catch (error) { showSaveStatus('本機儲存失敗，請先備份目前內容', true); }
+                    return;
+                }
+                const desired = structuredClone(allData[date] || []);
+                const base = structuredClone(editBases[date] || []);
+                if (JSON.stringify(base) === JSON.stringify(desired)) return;
+                operationClock = Math.max(Date.now(), operationClock + 1);
+                const operation = {
+                    id: crypto.randomUUID(), uid: currentUser.uid, date,
+                    base, local: desired, createdAt: operationClock
+                };
+                editBases[date] = structuredClone(desired);
+                try { localStorage.setItem(pendingPrefix + operation.id, JSON.stringify(operation)); }
+                catch (error) {
+                    memoryOperations.push(operation);
+                    syncError = '無法保存待同步項目，請先下載待同步備份，並保留此頁。';
+                }
+                showSaveStatus('作業待同步');
+                refreshCloudNotice();
+                flushPendingOperations();
+            }
+
+            async function flushPendingOperations() {
+                if (flushingOperations) { flushRequested = true; return; }
+                if (!isCloudMode || !currentUser || !navigator.onLine) return;
+                const uid = currentUser.uid;
+                const session = cloudSession;
+                flushingOperations = true;
+                flushRequested = false;
+                let failed = false;
+                let lockUnavailable = false;
+                const process = async () => {
+                    while (isCloudMode && currentUser?.uid === uid && session === cloudSession) {
+                        const operation = pendingOperations().find(item => item.uid === uid);
+                        if (!operation) break;
+                        const reference = db.collection('users').doc(uid).collection('daily_records_low').doc(operation.date);
+                        let merged;
+                        await db.runTransaction(async transaction => {
+                            const snapshot = await transaction.get(reference);
+                            const remote = snapshot.exists ? snapshot.data().assignments || [] : [];
+                            merged = mergeAssignments(operation.base, operation.local, remote);
+                            transaction.set(reference, { assignments: merged }, { merge: true });
+                        });
+                        localStorage.removeItem(pendingPrefix + operation.id);
+                        memoryOperations = memoryOperations.filter(item => item.id !== operation.id);
+                        if (session !== cloudSession || currentUser?.uid !== uid) return;
+                        acceptRemoteDay(operation.date, merged);
+                        syncError = '';
+                        repaintCloudData();
+                    }
+                    showSaveStatus('已同步至雲端');
+                };
+                try {
+                    if (navigator.locks) {
+                        await navigator.locks.request('homework_tracker_low_sync_' + uid, { ifAvailable: true }, async lock => {
+                            if (!lock) { lockUnavailable = true; return; }
+                            await process();
+                        });
+                    } else await process();
+                } catch (error) {
+                    failed = true;
+                    if (session === cloudSession) {
+                        syncError = '作業尚未同步（' + (error.code || error.message) + '），變更已保留，請稍後按重試同步。';
+                        showSaveStatus('作業尚未同步', true);
+                    }
+                } finally {
+                    flushingOperations = false;
+                    refreshCloudNotice();
+                    if (session !== cloudSession && isCloudMode && currentUser) {
+                        setTimeout(flushPendingOperations, 0);
+                    } else if ((!failed || manualRetryRequested) && session === cloudSession && currentUser?.uid === uid) {
+                        try {
+                            if (flushRequested || manualRetryRequested || pendingOperations().some(operation => operation.uid === uid)) {
+                                manualRetryRequested = false;
+                                setTimeout(flushPendingOperations, lockUnavailable ? 200 : 0);
+                            }
+                        } catch (error) { syncError = error.message; refreshCloudNotice(); }
+                    }
+                }
+            }
+
+            retryRead.addEventListener('click', () => {
+                if (!isCloudMode || !currentUser) return;
+                handleLoginSuccess(currentUser);
+            });
+            retryWrite.addEventListener('click', () => {
+                if (flushingOperations) manualRetryRequested = true;
+                flushPendingOperations();
+            });
+            backupPending.addEventListener('click', () => {
+                const storage = {};
+                for (let index = 0; index < localStorage.length; index++) {
+                    const key = localStorage.key(index);
+                    if (key?.startsWith(pendingPrefix)) storage[key] = localStorage.getItem(key);
+                }
+                const value = { format: 'homework-pending-backup-v1', exportedAt: new Date().toISOString(), storage, memoryOperations, currentData: allData };
+                const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }));
+                const anchor = document.createElement('a');
+                anchor.href = url; anchor.download = '作業待同步備份-' + todayDateString() + '.json'; anchor.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+            });
+            window.addEventListener('online', flushPendingOperations);
+            window.addEventListener('storage', event => {
+                if (!event.key?.startsWith(pendingPrefix) || !isCloudMode) return;
+                Object.entries(cloudRecords).forEach(([date, remote]) => acceptRemoteDay(date, remote));
+                repaintCloudData();
+                flushPendingOperations();
+            });
+            window.addEventListener('beforeunload', event => {
+                if (memoryOperations.length) { event.preventDefault(); event.returnValue = ''; }
+            });
+            function refreshCloudDate() {
+                if (!isCloudMode || !currentUser) return;
+                if (subscribedToday !== todayDateString()) subscribeTodayAbsences(cloudSession);
+                updateAssignmentScope();
+            }
+            function scheduleMidnightRefresh() {
+                clearTimeout(midnightTimer);
+                const now = new Date();
+                const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+                midnightTimer = setTimeout(() => {
+                    refreshCloudDate();
+                    if (isCloudMode) scheduleMidnightRefresh();
+                }, tomorrow - now + 1000);
+            }
+            document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshCloudDate(); });
+            window.addEventListener('focus', refreshCloudDate);
+
 
             initDate();
             loadLocalData(); 
@@ -479,6 +904,7 @@
 
             function switchTab(tabName) {
                 currentTab = tabName;
+                updateAssignmentScope();
                 els.navDaily.classList.remove('active');
                 els.navMissing.classList.remove('active');
                 els.navCorrection.classList.remove('active');
@@ -555,110 +981,8 @@
                 }
             }
 
-            function handleLoginSuccess(user) {
-                setAppMode('cloud');
-                els.loginBtn.classList.add('hidden');
-                els.userInfo.classList.remove('hidden');
-                els.userInfo.classList.add('flex');
-                els.logoutBtn.classList.remove('hidden');
-                els.userName.textContent = user.displayName;
-                els.loadingOverlay.style.display = 'flex';
-
-                // 🔒 雲端資料：讀寫 config_low 避免覆蓋中年級的設定
-                const settingsRef = db.collection('users').doc(user.uid).collection('settings').doc('config_low');
-                unsubscribeSettings = settingsRef.onSnapshot((docSnap) => {
-                    if (docSnap.exists) {
-                        const data = docSnap.data();
-                        if (data.start) els.startSeat.value = data.start;
-                        if (data.end) els.endSeat.value = data.end;
-                        if (data.exclude) els.excludeSeats.value = data.exclude;
-                        if (data.customNames) students = data.customNames.map(item => ({ seatNumber: item.s, name: item.n }));
-                        if (data.customGroups) studentGroups = data.customGroups;
-                        if(currentTab === 'daily') render();
-                        else switchTab(currentTab); 
-                    } else {
-                        saveSettings();
-                    }
-                });
-
-                // 🔒 雲端資料：對接 daily_records_low
-                const recordsRef = db.collection('users').doc(user.uid).collection('daily_records_low');
-                unsubscribeData = recordsRef.onSnapshot((snapshot) => {
-                    snapshot.docChanges().forEach((change) => {
-                        const date = change.doc.id;
-                        if (change.type === "removed") {
-                            delete allData[date];
-                        } else {
-                            allData[date] = change.doc.data().assignments || [];
-                        }
-                    });
-                    loadAssignmentsForDate(currentDate);
-                    
-                    if(currentTab === 'daily') render();
-                    else switchTab(currentTab);
-
-                    els.loadingOverlay.style.display = 'none';
-                });
-
-                // 🌟 雲端防護罩：對接 board_records_low 取得低年級看板的請假狀況
-                const boardRef = db.collection('users').doc(user.uid).collection('board_records_low');
-                unsubscribeBoard = boardRef.onSnapshot((snapshot) => {
-                    snapshot.docChanges().forEach((change) => {
-                        const date = change.doc.id;
-                        if (change.type === "removed") {
-                            delete absentData[date];
-                        } else {
-                            const data = change.doc.data();
-                            let absents = data.absentSeats || [];
-                            // 升級：讀取看板寫入的最新 leaves 物件
-                            if (data.leaves) {
-                                absents = [...new Set([...absents, ...Object.keys(data.leaves).map(Number)])];
-                            }
-                            absentData[date] = absents;
-                        }
-                    });
-                    if(currentTab === 'daily') render();
-                    else switchTab(currentTab);
-                });
-            }
-
-            function handleLogoutSuccess() {
-                setAppMode('local');
-                els.loginBtn.classList.remove('hidden');
-                els.userInfo.classList.add('hidden');
-                els.userInfo.classList.remove('flex');
-                els.logoutBtn.classList.add('hidden');
-                if (unsubscribeData) unsubscribeData();
-                if (unsubscribeSettings) unsubscribeSettings();
-                if (unsubscribeBoard) unsubscribeBoard();
-                loadLocalData();
-                loadAssignmentsForDate(currentDate);
-                switchTab('daily');
-            }
-
             function saveData() {
                 saveSpecificDateData(currentDate);
-            }
-
-            function saveSpecificDateData(dateStrToSave) {
-                showSaveStatus("儲存中...");
-                const payload = {
-                    assignments: allData[dateStrToSave] || []
-                };
-                
-                if (isCloudMode && currentUser) {
-                    // 🔒 儲存到 daily_records_low
-                    const docRef = db.collection('users').doc(currentUser.uid).collection('daily_records_low').doc(dateStrToSave);
-                    docRef.set(payload, { merge: true })
-                        .then(() => showSaveStatus("已同步至雲端"))
-                        .catch((error) => {
-                            console.error("同步錯誤:", error);
-                            showSaveStatus("同步失敗，請檢查網路", true);
-                        });
-                } else {
-                    localStorage.setItem(LOCAL_STORAGE_KEY_DATA, JSON.stringify(allData));
-                    showSaveStatus("已儲存至本機");
-                }
             }
 
             function saveSettings() {
@@ -679,6 +1003,7 @@
             }
 
             function loadAssignmentsForDate(dateStr) {
+                updateAssignmentScope();
                 if (!allData[dateStr]) {
                     allData[dateStr] = []; 
                 }
@@ -919,7 +1244,7 @@
                 if (!hasAnyRecords) {
                     els.summaryGrid.classList.add('hidden');
                     els.summaryEmpty.classList.remove('hidden');
-                    els.summaryEmpty.querySelector('h3').textContent = isMissing ? '太棒了！全班作業都交齊了！' : '太棒了！沒有人需要訂正！';
+                    els.summaryEmpty.querySelector('h3').textContent = isCloudMode && readErrors.records ? '資料尚未完整載入，請重新載入後確認' : isMissing ? '太棒了！全班作業都交齊了！' : '太棒了！沒有人需要訂正！';
                 }
             }
 
@@ -981,14 +1306,19 @@
                         if (!active) return alert("請先新增作業！");
                         els.modalTitle.textContent = `${group.name} 全員繳交？`;
                         els.modalDesc.textContent = `成員: ${group.members.join(', ')}`;
+                        const assignmentDate = currentDate;
+                        const assignmentId = active.id;
                         pendingAction = () => {
+                            const target = allData[assignmentDate]?.find(item => item.id === assignmentId);
+                            if (!target) return;
+                            const currentAbsent = getGlobalAbsentSeats();
                             group.members.forEach(seatNum => {
                                 if (students.find(s => s.seatNumber === seatNum) && !currentAbsent.includes(seatNum)) {
-                                    active.records[seatNum] = 'submitted';
+                                    target.records[seatNum] = 'submitted';
                                 }
                             });
                             render();
-                            saveData();
+                            saveSpecificDateData(assignmentDate);
                         };
                         els.modal.classList.remove('hidden');
                     };
@@ -1128,6 +1458,7 @@
             }
 
             function renderMiniCalendar() {
+                updateAssignmentScope();
                 const year = calendarDate.getFullYear();
                 const month = calendarDate.getMonth();
                 els.calendarTitle.textContent = `${year} 年 ${month + 1} 月`;
@@ -1301,11 +1632,14 @@
                 const label = statusMap[status].text;
                 els.modalTitle.textContent = '全班標記為「' + label + '」？';
                 els.modalDesc.textContent = '將「' + active.name + '」所有未請假學生的狀態設為「' + label + '」，請假學生會自動略過。';
+                const assignmentId = active.id;
                 pendingAction = () => {
+                    const target = allData[assignmentDate]?.find(item => item.id === assignmentId);
+                    if (!target) return;
                     const currentAbsent = getGlobalAbsentSeats();
                     students.forEach(student => {
                         if (!currentAbsent.includes(student.seatNumber)) {
-                            active.records[student.seatNumber] = status;
+                            target.records[student.seatNumber] = status;
                         }
                     });
                     render();
