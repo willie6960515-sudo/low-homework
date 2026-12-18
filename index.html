@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>作業繳交 v005</title>
+    <title>作業繳交 v006</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
     
@@ -104,7 +104,7 @@
         <!-- 標題與登入區 -->
         <header class="flex flex-col md:flex-row justify-between items-center relative gap-4">
             <div class="text-center md:text-left">
-                <h1 class="text-3xl sm:text-4xl font-bold text-gray-700">每日作業繳交紀錄 <span class="text-sm text-blue-500 font-bold ml-2">v005</span></h1>
+                <h1 class="text-3xl sm:text-4xl font-bold text-gray-700">每日作業繳交紀錄 <span class="text-sm text-blue-500 font-bold ml-2">v006</span></h1>
                 <p class="text-lg text-gray-500 mt-2 flex items-center gap-2 justify-center md:justify-start">
                     <span id="app-mode-label">單機模式 (未登入)</span>
                     <span id="save-indicator" class="text-xs bg-gray-200 text-gray-600 px-2 py-0.5 rounded-full hidden">已存檔</span>
@@ -462,9 +462,9 @@ function mergeAssignments(base, local, remote) {
             let scopeKey = '';
             let scopeGeneration = 0;
             let cloudSession = 0;
-            let flushingOperations = false;
-            let flushRequested = false;
-            let manualRetryRequested = false;
+            const activeWrites = new Map();
+            const recoveringDates = new Set();
+            let saveStatusTimer = null;
             let memoryOperations = [];
             let operationClock = 0;
             let midnightTimer = null;
@@ -501,12 +501,12 @@ function mergeAssignments(base, local, remote) {
                 catch (error) { syncError = error.message; }
                 const messages = Object.values(readErrors);
                 if (syncError) messages.push(syncError);
-                if (pending.length) messages.push('作業待同步 ' + pending.length + ' 筆，請保留此瀏覽器的網站資料。');
+                if (pending.length && !navigator.onLine) messages.push('目前離線，變更已暫存，連線後會自動同步。');
                 notice.hidden = messages.length === 0;
                 noticeText.textContent = messages.join(' ');
                 retryRead.hidden = Object.keys(readErrors).length === 0;
-                retryWrite.hidden = pending.length === 0;
-                backupPending.hidden = pending.length === 0 && !syncError;
+                retryWrite.hidden = pending.length === 0 || (!syncError && navigator.onLine);
+                backupPending.hidden = !syncError && (pending.length === 0 || navigator.onLine);
             }
 
             function acceptRemoteDay(date, remote) {
@@ -515,7 +515,7 @@ function mergeAssignments(base, local, remote) {
                 try {
                     for (const operation of pendingOperations()) {
                         if (operation.uid === currentUser?.uid && operation.date === date) {
-                            value = mergeAssignments(operation.base, operation.local, value);
+                            value = operation.direct ? structuredClone(operation.local) : mergeAssignments(operation.base, operation.local, value);
                         }
                     }
                 } catch (error) { syncError = error.message; }
@@ -631,7 +631,7 @@ function mergeAssignments(base, local, remote) {
 
             function handleLoginSuccess(user) {
                 cloudSession++;
-                manualRetryRequested = false;
+                activeWrites.clear();
                 const session = cloudSession;
                 stopAssignmentScope();
                 if (unsubscribeSettings) unsubscribeSettings();
@@ -668,12 +668,12 @@ function mergeAssignments(base, local, remote) {
                 subscribeTodayAbsences(session);
                 scheduleMidnightRefresh();
                 updateAssignmentScope();
-                flushPendingOperations();
+                retryPendingWrites();
             }
 
             function handleLogoutSuccess() {
                 cloudSession++;
-                manualRetryRequested = false;
+                activeWrites.clear();
                 clearTimeout(midnightTimer);
                 stopAssignmentScope();
                 if (unsubscribeSettings) unsubscribeSettings();
@@ -696,7 +696,7 @@ function mergeAssignments(base, local, remote) {
                 refreshCloudNotice();
             }
 
-            function saveSpecificDateData(date) {
+            function saveSpecificDateData(date, force = false) {
                 if (!isCloudMode || !currentUser) {
                     try {
                         localStorage.setItem(LOCAL_STORAGE_KEY_DATA, JSON.stringify(allData));
@@ -706,79 +706,93 @@ function mergeAssignments(base, local, remote) {
                 }
                 const desired = structuredClone(allData[date] || []);
                 const base = structuredClone(editBases[date] || []);
-                if (JSON.stringify(base) === JSON.stringify(desired)) return;
-                operationClock = Math.max(Date.now(), operationClock + 1);
+                if (!force && JSON.stringify(base) === JSON.stringify(desired)) return;
+                const previous = pendingOperations().filter(item => item.uid === currentUser.uid && item.date === date);
+                operationClock = Math.max(Date.now(), operationClock + 1, ...previous.map(item => item.createdAt + 1));
                 const operation = {
-                    id: crypto.randomUUID(), uid: currentUser.uid, date,
-                    base, local: desired, createdAt: operationClock
+                    id: 'direct:' + currentUser.uid + ':' + date,
+                    uid: currentUser.uid, date, base, local: desired,
+                    createdAt: operationClock, direct: true
                 };
                 editBases[date] = structuredClone(desired);
+                memoryOperations = memoryOperations.filter(item => item.id !== operation.id);
                 try { localStorage.setItem(pendingPrefix + operation.id, JSON.stringify(operation)); }
                 catch (error) {
                     memoryOperations.push(operation);
-                    syncError = '無法保存待同步項目，請先下載待同步備份，並保留此頁。';
+                    syncError = '無法保存本機備份，請保留此頁直到雲端同步完成。';
                 }
-                showSaveStatus('作業待同步');
-                refreshCloudNotice();
-                flushPendingOperations();
+                writeDirectOperation(operation);
             }
 
-            async function flushPendingOperations() {
-                if (flushingOperations) { flushRequested = true; return; }
+            function writeDirectOperation(operation) {
+                if (!isCloudMode || currentUser?.uid !== operation.uid) return Promise.resolve();
+                const session = cloudSession;
+                const key = operation.uid + ':' + operation.date;
+                const previous = activeWrites.get(key);
+                if (previous?.operation.createdAt === operation.createdAt && previous.session === session) return previous.promise;
+                const write = { operation, session, promise: null };
+                activeWrites.set(key, write);
+                showSaveStatus('同步中...');
+                refreshCloudNotice();
+                const reference = db.collection('users').doc(operation.uid).collection('daily_records_low').doc(operation.date);
+                // Every change is sent immediately. Firestore handles its own network delivery.
+                write.promise = Promise.resolve().then(() => reference.set({ assignments: operation.local }, { merge: true }))
+                    .then(() => {
+                        if (activeWrites.get(key) !== write || session !== cloudSession || currentUser?.uid !== operation.uid) return;
+                        for (const item of pendingOperations()) {
+                            if (item.uid === operation.uid && item.date === operation.date && item.createdAt <= operation.createdAt) {
+                                localStorage.removeItem(pendingPrefix + item.id);
+                            }
+                        }
+                        memoryOperations = memoryOperations.filter(item => item.uid !== operation.uid || item.date !== operation.date || item.createdAt > operation.createdAt);
+                        activeWrites.delete(key);
+                        if (!pendingOperations().some(item => item.uid === operation.uid)) {
+                            syncError = '';
+                            showSaveStatus('已同步至雲端');
+                        }
+                        refreshCloudNotice();
+                    })
+                    .catch(error => {
+                        if (activeWrites.get(key) !== write || session !== cloudSession || currentUser?.uid !== operation.uid) return;
+                        activeWrites.delete(key);
+                        syncError = '同步失敗（' + (error.code || error.message) + '），請按重試同步。';
+                        showSaveStatus('同步失敗', true);
+                        refreshCloudNotice();
+                    });
+                return write.promise;
+            }
+
+            async function retryPendingWrites() {
                 if (!isCloudMode || !currentUser || !navigator.onLine) return;
                 const uid = currentUser.uid;
                 const session = cloudSession;
-                flushingOperations = true;
-                flushRequested = false;
-                let failed = false;
-                let lockUnavailable = false;
-                const process = async () => {
-                    while (isCloudMode && currentUser?.uid === uid && session === cloudSession) {
-                        const operation = pendingOperations().find(item => item.uid === uid);
-                        if (!operation) break;
-                        const reference = db.collection('users').doc(uid).collection('daily_records_low').doc(operation.date);
-                        let merged;
-                        await db.runTransaction(async transaction => {
-                            const snapshot = await transaction.get(reference);
-                            const remote = snapshot.exists ? snapshot.data().assignments || [] : [];
-                            merged = mergeAssignments(operation.base, operation.local, remote);
-                            transaction.set(reference, { assignments: merged }, { merge: true });
-                        });
-                        localStorage.removeItem(pendingPrefix + operation.id);
-                        memoryOperations = memoryOperations.filter(item => item.id !== operation.id);
-                        if (session !== cloudSession || currentUser?.uid !== uid) return;
-                        acceptRemoteDay(operation.date, merged);
-                        syncError = '';
-                        repaintCloudData();
-                    }
-                    showSaveStatus('已同步至雲端');
-                };
                 try {
-                    if (navigator.locks) {
-                        await navigator.locks.request('homework_tracker_low_sync_' + uid, { ifAvailable: true }, async lock => {
-                            if (!lock) { lockUnavailable = true; return; }
-                            await process();
-                        });
-                    } else await process();
-                } catch (error) {
-                    failed = true;
-                    if (session === cloudSession) {
-                        syncError = '作業尚未同步（' + (error.code || error.message) + '），變更已保留，請稍後按重試同步。';
-                        showSaveStatus('作業尚未同步', true);
-                    }
-                } finally {
-                    flushingOperations = false;
-                    refreshCloudNotice();
-                    if (session !== cloudSession && isCloudMode && currentUser) {
-                        setTimeout(flushPendingOperations, 0);
-                    } else if ((!failed || manualRetryRequested) && session === cloudSession && currentUser?.uid === uid) {
+                    const dates = new Set(pendingOperations().filter(item => item.uid === uid).map(item => item.date));
+                    await Promise.all([...dates].map(async date => {
+                        const operations = pendingOperations().filter(item => item.uid === uid && item.date === date);
+                        const latest = operations.at(-1);
+                        if (!latest) return;
+                        if (latest.direct) return writeDirectOperation(latest);
+                        // Recover v005 backups once, using the current server copy as the merge base.
+                        const key = uid + ':' + date;
+                        if (recoveringDates.has(key)) return;
+                        recoveringDates.add(key);
                         try {
-                            if (flushRequested || manualRetryRequested || pendingOperations().some(operation => operation.uid === uid)) {
-                                manualRetryRequested = false;
-                                setTimeout(flushPendingOperations, lockUnavailable ? 200 : 0);
-                            }
-                        } catch (error) { syncError = error.message; refreshCloudNotice(); }
-                    }
+                            const reference = db.collection('users').doc(uid).collection('daily_records_low').doc(date);
+                            const snapshot = await reference.get({ source: 'server' });
+                            if (session !== cloudSession || currentUser?.uid !== uid) return;
+                            const current = pendingOperations().filter(item => item.uid === uid && item.date === date).at(-1);
+                            if (!current) return;
+                            if (current.direct) return writeDirectOperation(current);
+                            acceptRemoteDay(date, snapshot.exists ? snapshot.data().assignments || [] : []);
+                            saveSpecificDateData(date, true);
+                            repaintCloudData();
+                        } finally { recoveringDates.delete(key); }
+                    }));
+                } catch (error) {
+                    if (session !== cloudSession || currentUser?.uid !== uid) return;
+                    syncError = '待同步資料恢復失敗（' + (error.code || error.message) + '），請按重試同步。';
+                    refreshCloudNotice();
                 }
             }
 
@@ -786,10 +800,7 @@ function mergeAssignments(base, local, remote) {
                 if (!isCloudMode || !currentUser) return;
                 handleLoginSuccess(currentUser);
             });
-            retryWrite.addEventListener('click', () => {
-                if (flushingOperations) manualRetryRequested = true;
-                flushPendingOperations();
-            });
+            retryWrite.addEventListener('click', retryPendingWrites);
             backupPending.addEventListener('click', () => {
                 const storage = {};
                 for (let index = 0; index < localStorage.length; index++) {
@@ -802,15 +813,15 @@ function mergeAssignments(base, local, remote) {
                 anchor.href = url; anchor.download = '作業待同步備份-' + todayDateString() + '.json'; anchor.click();
                 setTimeout(() => URL.revokeObjectURL(url), 1000);
             });
-            window.addEventListener('online', flushPendingOperations);
+            window.addEventListener('online', retryPendingWrites);
             window.addEventListener('storage', event => {
                 if (!event.key?.startsWith(pendingPrefix) || !isCloudMode) return;
                 Object.entries(cloudRecords).forEach(([date, remote]) => acceptRemoteDay(date, remote));
                 repaintCloudData();
-                flushPendingOperations();
+                retryPendingWrites();
             });
             window.addEventListener('beforeunload', event => {
-                if (memoryOperations.length) { event.preventDefault(); event.returnValue = ''; }
+                if (memoryOperations.length || activeWrites.size) { event.preventDefault(); event.returnValue = ''; }
             });
             function refreshCloudDate() {
                 if (!isCloudMode || !currentUser) return;
@@ -884,6 +895,7 @@ function mergeAssignments(base, local, remote) {
 
             function showSaveStatus(msg, isError = false) {
                 if (!els.saveIndicator) return;
+                clearTimeout(saveStatusTimer);
                 els.saveIndicator.textContent = msg;
                 els.saveIndicator.classList.remove('hidden', 'text-gray-600', 'bg-gray-200', 'text-red-600', 'bg-red-100', 'text-green-600', 'bg-green-100', 'text-blue-600', 'bg-blue-100');
                 
@@ -898,7 +910,7 @@ function mergeAssignments(base, local, remote) {
                 els.saveIndicator.classList.remove('hidden');
                 
                 if (!msg.includes("中...")) {
-                    setTimeout(() => els.saveIndicator.classList.add('hidden'), 2000);
+                    saveStatusTimer = setTimeout(() => els.saveIndicator.classList.add('hidden'), 2000);
                 }
             }
 
