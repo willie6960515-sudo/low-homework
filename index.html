@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>作業繳交 v006</title>
+    <title>作業繳交 v007</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
     
@@ -104,7 +104,7 @@
         <!-- 標題與登入區 -->
         <header class="flex flex-col md:flex-row justify-between items-center relative gap-4">
             <div class="text-center md:text-left">
-                <h1 class="text-3xl sm:text-4xl font-bold text-gray-700">每日作業繳交紀錄 <span class="text-sm text-blue-500 font-bold ml-2">v006</span></h1>
+                <h1 class="text-3xl sm:text-4xl font-bold text-gray-700">每日作業繳交紀錄 <span class="text-sm text-blue-500 font-bold ml-2">v007</span></h1>
                 <p class="text-lg text-gray-500 mt-2 flex items-center gap-2 justify-center md:justify-start">
                     <span id="app-mode-label">單機模式 (未登入)</span>
                     <span id="save-indicator" class="text-xs bg-gray-200 text-gray-600 px-2 py-0.5 rounded-full hidden">已存檔</span>
@@ -459,6 +459,7 @@ function mergeAssignments(base, local, remote) {
             let editBases = {};
             let readErrors = {};
             let syncError = '';
+            let cloudViewDirty = true;
             let scopeKey = '';
             let scopeGeneration = 0;
             let cloudSession = 0;
@@ -519,14 +520,18 @@ function mergeAssignments(base, local, remote) {
                         }
                     }
                 } catch (error) { syncError = error.message; }
+                if (JSON.stringify(allData[date] || []) !== JSON.stringify(value)) cloudViewDirty = true;
                 allData[date] = value;
                 editBases[date] = structuredClone(value);
             }
 
             function repaintCloudData() {
                 loadAssignmentsForDate(currentDate);
-                if (currentTab === 'daily') render();
-                else renderSummary(currentSummaryStatus);
+                if (cloudViewDirty) {
+                    if (currentTab === 'daily') render();
+                    else renderSummary(currentSummaryStatus);
+                    cloudViewDirty = false;
+                }
                 refreshCloudNotice();
             }
 
@@ -619,6 +624,7 @@ function mergeAssignments(base, local, remote) {
                         if (session !== cloudSession) return;
                         const data = snapshot.exists ? snapshot.data() : {};
                         absentData = { [date]: [...new Set([...(data.absentSeats || []), ...Object.keys(data.leaves || {}).map(Number)])] };
+                        cloudViewDirty = true;
                         delete readErrors.absences;
                         repaintCloudData();
                     }, error => {
@@ -638,6 +644,7 @@ function mergeAssignments(base, local, remote) {
                 if (unsubscribeBoard) unsubscribeBoard();
                 allData = {};
                 cloudRecords = {};
+                cloudViewDirty = true;
                 editBases = {};
                 readErrors = {};
                 syncError = '';
@@ -658,6 +665,7 @@ function mergeAssignments(base, local, remote) {
                         if (data.customNames) students = data.customNames.map(item => ({ seatNumber: item.s, name: item.n }));
                         if (data.customGroups) studentGroups = data.customGroups;
                     } else saveSettings();
+                    cloudViewDirty = true;
                     delete readErrors.settings;
                     repaintCloudData();
                 }, error => {
@@ -680,6 +688,7 @@ function mergeAssignments(base, local, remote) {
                 if (unsubscribeBoard) unsubscribeBoard();
                 unsubscribeSettings = unsubscribeBoard = null;
                 cloudRecords = {};
+                cloudViewDirty = true;
                 editBases = {};
                 readErrors = {};
                 syncError = '';
@@ -1301,6 +1310,7 @@ function mergeAssignments(base, local, remote) {
                     els.statsTitle.textContent = '無作業';
                     els.deleteAssignmentBtn.classList.add('opacity-30', 'cursor-not-allowed');
                 }
+                cloudViewDirty = false;
             }
 
             function renderGroupButtons() {
@@ -1430,7 +1440,7 @@ function mergeAssignments(base, local, remote) {
                             <div class="student-seat-number text-2xl pointer-events-none">${student.seatNumber}</div>
                         </div>
                         <div class="text-sm truncate px-1 pointer-events-none">${student.name || '　'}</div>
-                        <div class="text-xs mt-1 border-t ${statusBorderClass} pt-1 pointer-events-none">${statusText}</div>
+                        <div class="student-status-label text-xs mt-1 border-t ${statusBorderClass} pt-1 pointer-events-none">${statusText}</div>
                     `;
 
                     appendFamilyBadge(div.querySelector('.student-card-heading'), familiesBySeat.get(student.seatNumber));
@@ -1469,6 +1479,22 @@ function mergeAssignments(base, local, remote) {
                 els.toBeCorrectedList.textContent = toBeCorrected.join(', ') || '無';
             }
 
+            function updateCalendarDayStatus(dateStr, cell = els.miniCalendarGrid.querySelector('[data-date="' + dateStr + '"]')) {
+                if (!cell) return;
+                cell.querySelector('.status-dot')?.remove();
+                const dayAssignments = allData[dateStr] || [];
+                if (!dayAssignments.length) return;
+                const currentAbsent = getGlobalAbsentSeats();
+                const presentStudents = students.filter(student => !currentAbsent.includes(student.seatNumber));
+                const hasUnsubmitted = dayAssignments.some(assignment => presentStudents.some(student =>
+                    (assignment.records[student.seatNumber] || 'not-submitted') === 'not-submitted'));
+                const hasToBeCorrected = dayAssignments.some(assignment => presentStudents.some(student =>
+                    assignment.records[student.seatNumber] === 'to-be-corrected'));
+                const dot = document.createElement('div');
+                dot.className = 'status-dot ' + (hasUnsubmitted ? 'dot-red' : hasToBeCorrected ? 'dot-blue' : 'dot-green');
+                cell.appendChild(dot);
+            }
+
             function renderMiniCalendar() {
                 updateAssignmentScope();
                 const year = calendarDate.getFullYear();
@@ -1487,27 +1513,8 @@ function mergeAssignments(base, local, remote) {
                     cell.textContent = d;
                     if (dateStr === currentDate) cell.classList.add('active');
                     
-                    if (allData[dateStr] && allData[dateStr].length > 0) {
-                        const dayAssignments = allData[dateStr];
-                        const currentAbsent = getGlobalAbsentSeats();
-
-                        let hasUnsubmitted = false, hasToBeCorrected = false;
-                        for (const assign of dayAssignments) {
-                            if (students.some(s => !currentAbsent.includes(s.seatNumber) && (assign.records[s.seatNumber] || 'not-submitted') === 'not-submitted')) { 
-                                hasUnsubmitted = true; 
-                                break; 
-                            }
-                            if (students.some(s => !currentAbsent.includes(s.seatNumber) && assign.records[s.seatNumber] === 'to-be-corrected')) {
-                                hasToBeCorrected = true;
-                            }
-                        }
-                        const dot = document.createElement('div');
-                        dot.className = 'status-dot';
-                        if (hasUnsubmitted) dot.classList.add('dot-red');
-                        else if (hasToBeCorrected) dot.classList.add('dot-blue');
-                        else dot.classList.add('dot-green');
-                        cell.appendChild(dot);
-                    }
+                    cell.dataset.date = dateStr;
+                    updateCalendarDayStatus(dateStr, cell);
                     cell.onclick = () => { els.dateInput.value = dateStr; currentDate = dateStr; loadAssignmentsForDate(currentDate); render(); };
                     els.miniCalendarGrid.appendChild(cell);
                 }
@@ -1600,8 +1607,15 @@ function mergeAssignments(base, local, remote) {
                 const active = getActiveAssignment();
                 if(!active) return;
                 const curr = active.records[seat] || 'not-submitted';
-                active.records[seat] = statusCycle[(statusCycle.indexOf(curr) + 1) % statusCycle.length];
-                render(); saveData();
+                const nextStatus = statusCycle[(statusCycle.indexOf(curr) + 1) % statusCycle.length];
+                active.records[seat] = nextStatus;
+                const statusClasses = Object.values(statusMap).flatMap(info => info.className.split(' '));
+                t.classList.remove(...statusClasses);
+                t.classList.add(...statusMap[nextStatus].className.split(' '));
+                t.querySelector('.student-status-label').textContent = statusMap[nextStatus].text;
+                updateStats();
+                updateCalendarDayStatus(currentDate);
+                saveData();
             });
 
             els.addAssignmentBtn.addEventListener('click', () => {
